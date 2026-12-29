@@ -19,7 +19,6 @@ Run with verification: uv run corn_silk_analysis.py --verify
 import argparse
 import re
 from collections import defaultdict
-from functools import lru_cache
 from itertools import combinations, product
 from pathlib import Path
 from string import ascii_lowercase
@@ -120,14 +119,17 @@ def read_inputs(folder):
     if (samples["Treatment"] + "-" + samples["Batch"].astype(str)).tolist() != SAMPLES:
         raise ValueError("Sample labels and batch identifiers disagree")
     traits = samples.drop(columns=["Treatment", "Batch"]).T
-    traits.index = [trait_name(name) for name in traits.index]
+    names = traits.index.map(trait_name)
     if traits.shape != (15, 18) or volatile.shape != (34, 18):
         raise ValueError("Check the dimensions of S4 and S5")
     counts = ["L. plantarum", "S. cerevisiae"]
-    if traits.drop(index=counts).eq("ND").any().any() or traits.eq("").any().any():
+    if traits.loc[~names.isin(counts)].eq("ND").any().any() or traits.eq("").any().any():
         raise ValueError("Unexpected missing measurement in S5")
-    traits = traits.mask(traits.eq("ND")).astype(float)
-    for frame in (areas, volatile, traits.loc[TRAITS]):
+    nd = traits.eq("ND")
+    traits = traits.mask(nd).astype(float)
+    if not np.array_equal(~np.isfinite(traits), nd):
+        raise ValueError("Invalid measurement in S5")
+    for frame in (areas, volatile, traits.loc[names.isin(TRAITS)]):
         if not np.isfinite(frame.values).all() or (frame.values <= 0).any():
             raise ValueError("Check for missing or nonpositive values")
     return info.loc[matrix.index].set_index("Metabolite"), areas, traits, volatile, classes
@@ -235,43 +237,56 @@ def group_letters(p, means):
             for i in range(len(means))]
 
 
-@lru_cache
-def critical_range(n, df):
-    return stats.studentized_range.ppf(.95, n, df)
+def holm(pvalues):
+    """Holm-adjusted p values in the original comparison order."""
+    p = np.asarray(pvalues, dtype=float)
+    order = np.argsort(p)
+    adjusted = np.empty_like(p)
+    scaled = p[order] * np.arange(len(p), 0, -1)
+    adjusted[order] = np.minimum(1., np.maximum.accumulate(scaled))
+    return adjusted
 
 
 def endpoint_tests(traits, volatile):
-    data = pd.concat([traits, volatile.loc[VOLATILES]])
-    summaries, omnibus, pairs = [], [], []
-    for endpoint, row in data.iterrows():
-        x = row.to_numpy().reshape(len(GROUPS), 3)
+    """Pair treatments by fermentation batch and adjust within each indicator."""
+    levels = volatile.loc[VOLATILES].add_suffix(" (µg IS eq./kg)", axis="index")
+    data = pd.concat([traits, levels], verify_integrity=True)
+    summaries, pairs, diagnostics = [], [], []
+    # SAMPLES orders each treatment by batch 1, 2, 3 independently of input row order.
+    for label, row in data.loc[:, SAMPLES].iterrows():
+        endpoint = trait_name(label)
+        indicator, _, unit = label.partition(" (")
+        unit = unit.removesuffix(")") or "Unitless"
+        x = row.to_numpy(dtype=float).reshape(len(GROUPS), 3)
         detected = np.isfinite(x).sum(axis=1)
         if not np.isin(detected, [0, 3]).all():
             raise ValueError(f"Partial detection in {endpoint}")
+        # Groups with all three counts below the detection limit remain ND.
         valid = np.flatnonzero(detected)
+        if len(valid) < 2:
+            raise ValueError(f"Too few quantifiable treatments for {endpoint}")
         y = x[valid]
-        k = len(y)
-        means = y.mean(axis=1)
-        residuals = y - means[:, None]
-        df = y.size - k
-        sse = (residuals**2).sum()
-        sst = y.shape[1] * ((means - y.mean())**2).sum()
-        f, p = stats.f_oneway(*y)
-        sw = stats.shapiro(residuals.ravel()).pvalue
-        lev = stats.levene(*y, center="mean").pvalue
-        omnibus.append([endpoint, k - 1, df, f, p, sst / (sst + sse), sw, lev])
+        contrasts = list(combinations(range(len(valid)), 2))
+        tests = []
+        for i, j in contrasts:
+            a, b = GROUPS[valid[i]], GROUPS[valid[j]]
+            delta = y[i] - y[j]
+            if np.ptp(delta) == 0:
+                raise ValueError(f"Constant paired differences for {endpoint}: {a} vs {b}")
+            test = stats.ttest_rel(y[i], y[j], alternative="two-sided")
+            ci = test.confidence_interval(.95)  # Pointwise interval for A minus B.
+            sw = stats.shapiro(delta)
+            tests.append([indicator, unit, a, b, len(delta), delta.mean(),
+                          ci.low, ci.high, test.pvalue])
+            diagnostics.append([indicator, a, b, test.statistic, int(test.df),
+                                sw.statistic, sw.pvalue])
 
-        # Equal-sized groups, with the Tukey family defined separately per endpoint.
-        se = np.sqrt(sse / df / y.shape[1])
-        width = critical_range(k, df) * se
-        adjusted = np.ones((k, k))
-        for i, j in combinations(range(k), 2):
-            difference = means[i] - means[j]
-            prob = stats.studentized_range.sf(abs(difference) / se, k, df)
-            adjusted[i, j] = adjusted[j, i] = prob
-            pairs.append([endpoint, GROUPS[valid[i]], GROUPS[valid[j]], difference,
-                          difference - width, difference + width, prob])
-        letters = dict(zip(valid, group_letters(adjusted, means)))
+        adjusted = np.ones((len(valid), len(valid)))
+        corrected = holm([test_row[-1] for test_row in tests])
+        for (i, j), test_row, p in zip(contrasts, tests, corrected):
+            adjusted[i, j] = adjusted[j, i] = p
+            pairs.append([*test_row, p])
+        letters = dict(zip(valid, group_letters(adjusted, y.mean(axis=1))))
         for i, group in enumerate(GROUPS):
             if detected[i]:
                 summaries.append([endpoint, group, 3, x[i].mean(), x[i].std(ddof=1), letters[i]])
@@ -280,9 +295,11 @@ def endpoint_tests(traits, volatile):
 
     return (
         pd.DataFrame(summaries, columns=["Endpoint", "Treatment", "Detected", "Mean", "SD", "Letters"]),
-        pd.DataFrame(omnibus, columns=["Endpoint", "df_group", "df_error", "F", "p", "eta_squared",
-                                       "Shapiro_residual_p", "Levene_mean_p"]),
-        pd.DataFrame(pairs, columns=["Endpoint", "A", "B", "A_minus_B", "CI_low", "CI_high", "Tukey_p"]),
+        pd.DataFrame(pairs, columns=["Indicator", "Unit", "Group A", "Group B", "Paired batches (n)",
+                                     "Mean paired difference (A − B)", "95% CI lower bound",
+                                     "95% CI upper bound", "Unadjusted p value", "Holm-adjusted p value"]),
+        pd.DataFrame(diagnostics, columns=["Indicator", "Group A", "Group B", "Paired t", "df",
+                                           "Shapiro-Wilk W", "Shapiro-Wilk p value"]),
     )
 
 
@@ -593,6 +610,12 @@ def verify_tables(folder, results):
                 np.testing.assert_allclose([summary.Mean, summary.SD],
                                            [values.mean(), values.std()], rtol=1e-10)
     print("S5  Replicate summaries and non-detections matched")
+    n = check_table(results["paired_comparisons"], read_table(folder, 5, "Paired comparisons"),
+                    ["Indicator", "Group A", "Group B"],
+                    ["Mean paired difference (A − B)", "95% CI lower bound", "95% CI upper bound",
+                     "Unadjusted p value", "Holm-adjusted p value"],
+                    ["Unit", "Paired batches (n)"])
+    print(f"S5  {n} paired comparisons matched")
 
 
 def analyse(folder):
@@ -613,9 +636,11 @@ def analyse(folder):
     results["enrichment"] = enrich(info, diff, folder)
     results["pathways_shown"] = results["enrichment"].groupby("Comparison").head(15)
     results["ranking"], results["correlations"], results["fig7"] = association_tests(
-        traits, areas, volatile, candidates
+        traits.rename(index=trait_name), areas, volatile, candidates
     )
-    results["summary"], results["anova"], results["tukey"] = endpoint_tests(traits, volatile)
+    results["summary"], results["paired_comparisons"], results["paired_diagnostics"] = endpoint_tests(
+        traits, volatile
+    )
     results["log2_areas"] = log_areas.reset_index()
     return results
 
